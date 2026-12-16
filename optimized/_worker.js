@@ -4,11 +4,10 @@ import { connect } from "cloudflare:sockets";
  * 优化版 VLESS over WebSocket worker（Pages Functions / Workers 通用）
  *
  * 与上游 Vless_workers_pages 相比的改动：
- *  1. 只用 TLS + wss（443），不再输出无 TLS 的裸 VLESS 节点
- *     —— 新版 Xray 内核会直接拒绝 security=none 的配置。
+ *  1. 只用 TLS + wss（443），不再输出无 TLS 的裸 VLESS 节点。
  *  2. 订阅里强制带 path，避免导入后 ws path 为空。
  *  3. 支持显式 UUID（env.UUID / env.uuid），无则按 SUB_PATH 派生。
- *  4. 订阅同时提供明文 / base64 / Clash / sing-box，并带正确的 Content-Type。
+ *  4. 订阅同时提供明文 / base64 / Clash / sing-box，带正确 Content-Type。
  *  5. 443 端口优先走反代 IP，失败自动回退直连。
  * ============================================================ */
 
@@ -56,12 +55,8 @@ function 读取配置(env) {
     UUID: UUID正则.test(显式UUID) ? 显式UUID : 派生UUID(路径),
     反代: 解析反代(env.PROXY_IP ?? env.proxyip ?? ""),
     伪装站: String(env.FAKE_WEB ?? env.fakeweb ?? ""),
-    优选: String(env.PREFER_HOST ?? environment_默认优选()),
+    优选: String(env.PREFER_HOST || "openai.com"),
   };
-}
-
-function environment_默认优选() {
-  return "openai.com";
 }
 
 function 解析反代(值) {
@@ -89,25 +84,30 @@ function 派生UUID(路径) {
 
 /* --------------------------- 订阅生成 --------------------------- */
 
+function 纯主机名(host) {
+  return String(host || "").replace(/:\d+$/, "");
+}
+
 function 节点名称(host) {
-  return host.endsWith(".pages.dev") || host.endsWith(".workers.dev") ? "CF-EDGE" : host;
+  const 主机 = 纯主机名(host);
+  return 主机.endsWith(".pages.dev") || 主机.endsWith(".workers.dev") ? "CF-EDGE" : 主机;
 }
 
 function 节点地址(host, 配置) {
-  const 裸域名 = host.replace(/:\d+$/, "");
-  return 裸域名.endsWith(".pages.dev") || 裸域名.endsWith(".workers.dev") ? 配置.优选 : 裸域名;
+  const 主机 = 纯主机名(host);
+  return 主机.endsWith(".pages.dev") || 主机.endsWith(".workers.dev") ? 配置.优选 : 主机;
 }
 
 function 生成VLESS订阅(host, 配置) {
   const 地址 = 节点地址(host, 配置);
-  const 主机 = host.replace(/:\d+$/, "");
-  const 节点 = `vless://${配置.UUID}@${地址}:443?encryption=none&security=tls&sni=${主机}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=ws&host=${主机}&path=${encodeURIComponent(`/${配置.路径}/v2ray`)}#${节点名称(host)}`;
+  const 主机 = 纯主机名(host);
+  const 节点 = `vless://${配置.UUID}@${地址}:443?encryption=none&security=tls&sni=${主机}&fp=chrome&type=ws&host=${主机}&path=${encodeURIComponent(`/${配置.路径}/v2ray`)}#${节点名称(host)}`;
   return `${节点}\n`;
 }
 
 function 生成Clash配置(host, 配置) {
   const 地址 = 节点地址(host, 配置);
-  const 主机 = host.replace(/:\d+$/, "");
+  const 主机 = 纯主机名(host);
   return `mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -158,12 +158,20 @@ rules:
 
 function 生成Singbox配置(host, 配置) {
   const 地址 = 节点地址(host, 配置);
-  const 主机 = host.replace(/:\d+$/, "");
+  const 主机 = 纯主机名(host);
   return JSON.stringify({
     log: { level: "warn" },
     inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 7890 }],
     outbounds: [
-      { type: "vless", tag: "proxy", server: 地址, server_port: 443, uuid: 配置.UUID, tls: { enabled: true, server_name: 主机 }, transport: { type: "ws", path: `/${配置.路径}/v2ray`, headers: { Host: 主机 } } },
+      {
+        type: "vless",
+        tag: "proxy",
+        server: 地址,
+        server_port: 443,
+        uuid: 配置.UUID,
+        tls: { enabled: true, server_name: 主机 },
+        transport: { type: "ws", path: `/${配置.路径}/v2ray`, headers: { Host: 主机 } },
+      },
       { type: "direct", tag: "direct" },
     ],
     route: { final: "proxy" },
@@ -171,13 +179,13 @@ function 生成Singbox配置(host, 配置) {
 }
 
 function 生成信息页(host, 配置) {
-  const 主机 = host.replace(/:\d+$/, "");
+  const 主机 = 纯主机名(host);
   return [
     `节点名称: ${节点名称(host)}`,
     `服务器: ${节点地址(host, 配置)}`,
-    `端口: 443`,
+    "端口: 443",
     `UUID: ${配置.UUID}`,
-    `传输: ws + tls`,
+    "传输: ws + tls",
     `SNI: ${主机}`,
     `Host: ${主机}`,
     `路径: /${配置.路径}/v2ray`,
@@ -190,7 +198,7 @@ function 生成信息页(host, 配置) {
 }
 
 function 生成落地页(host, 配置) {
-  const 主机 = host.replace(/:\d+$/, "");
+  const 主机 = 纯主机名(host);
   return `<!doctype html><meta charset="utf-8"><title>${主机}</title>
 <style>body{font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:680px;margin:60px auto;padding:0 20px;color:#222}
 code{background:#f4f4f5;padding:2px 6px;border-radius:4px;font-size:14px}
@@ -266,27 +274,31 @@ function 启动管道(WS, 配置) {
 
   async function 建立连接(数据) {
     const 字节 = new Uint8Array(数据);
-    if (字节.length < 24) return;
+    if (字节.length < 22) return;
 
-    const 密钥 = 转UUID(字节, 1);
-    if (密钥 !== 配置.UUID) return;
+    if (转UUID(字节, 1) !== 配置.UUID) return;
 
     const 附加长度 = 字节[17];
-    const 端口位置 = 18 + 附加长度;
+    const 端口位置 = 19 + 附加长度;
+    if (字节.length < 端口位置 + 3) return;
+
     const 端口 = new DataView(数据.slice(端口位置, 端口位置 + 2)).getUint16(0);
+    const 类型 = 字节[端口位置 + 2];
 
     let 地址位置 = 端口位置 + 3;
-    const 类型 = 字节[端口位置 + 2];
     let 目标地址 = "";
 
     if (类型 === 1) {
+      if (字节.length < 地址位置 + 4) return;
       目标地址 = Array.from(字节.slice(地址位置, 地址位置 + 4)).join(".");
       地址位置 += 4;
     } else if (类型 === 2) {
       const 长度 = 字节[地址位置];
+      if (字节.length < 地址位置 + 1 + 长度) return;
       目标地址 = new TextDecoder().decode(字节.slice(地址位置 + 1, 地址位置 + 1 + 长度));
       地址位置 += 1 + 长度;
     } else if (类型 === 3) {
+      if (字节.length < 地址位置 + 16) return;
       const 段 = [];
       const 视图 = new DataView(数据.slice(地址位置, 地址位置 + 16));
       for (let i = 0; i < 8; i++) 段.push(视图.getUint16(i * 2).toString(16));
